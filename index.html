@@ -1,0 +1,447 @@
+<meta name='viewport' content='width=device-width, initial-scale=1'/><!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>مشاركة ملفات P2P</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+  <style>
+    body { background-color: #0f172a; color: white; }
+    .hidden-section { display: none; }
+    canvas.watermark { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col items-center justify-center p-4">
+  <!-- شاشة البداية -->
+  <div id="home-screen" class="text-center">
+    <h1 class="text-4xl font-bold mb-8">مشاركة ملفات آمنة P2P</h1>
+    <button onclick="showCreate()" class="bg-blue-600 hover:bg-blue-700 px-6 py-3 rounded text-xl m-2">إنشاء غرفة</button>
+    <button onclick="showJoin()" class="bg-green-600 hover:bg-green-700 px-6 py-3 rounded text-xl m-2">الانضمام</button>
+  </div>
+
+  <!-- شاشة الإنشاء -->
+  <div id="create-screen" class="hidden-section w-full max-w-md">
+    <h2 class="text-2xl mb-4">إنشاء غرفة</h2>
+    <input id="room-name" class="w-full p-2 mb-2 rounded text-black" placeholder="اسم الغرفة">
+    <input id="room-password" type="password" class="w-full p-2 mb-2 rounded text-black" placeholder="كلمة المرور">
+    <label class="block mb-1"><input type="checkbox" id="view-once"> مشاهدة لمرة واحدة</label>
+    <label class="block mb-1"><input type="checkbox" id="allow-download" checked> السماح بالتحميل</label>
+    <label class="block mb-2"><input type="checkbox" id="anti-spy"> تفعيل حماية الكاميرا (اختياري)</label>
+    <button onclick="createRoom()" class="bg-blue-600 w-full py-2 rounded">إنشاء</button>
+    <button onclick="goHome()" class="mt-2 text-gray-400 underline">رجوع</button>
+  </div>
+
+  <!-- شاشة الانضمام -->
+  <div id="join-screen" class="hidden-section w-full max-w-md">
+    <h2 class="text-2xl mb-4">انضم إلى غرفة</h2>
+    <input id="join-room-id" class="w-full p-2 mb-2 rounded text-black" placeholder="معرف الغرفة">
+    <input id="join-password" type="password" class="w-full p-2 mb-2 rounded text-black" placeholder="كلمة المرور">
+    <button onclick="joinRoom()" class="bg-green-600 w-full py-2 rounded">دخول</button>
+    <button onclick="goHome()" class="mt-2 text-gray-400 underline">رجوع</button>
+  </div>
+
+  <!-- لوحة المرسل -->
+  <div id="sender-dashboard" class="hidden-section w-full max-w-lg">
+    <h2 class="text-2xl mb-2">لوحة التحكم - <span id="sender-room-id"></span></h2>
+    <p class="mb-4" id="sender-status">في انتظار المستقبل...</p>
+    <input type="file" id="file-input" class="mb-2 text-black">
+    <button onclick="sendFile()" id="send-btn" class="bg-blue-600 px-4 py-2 rounded" disabled>إرسال الملف</button>
+    <button onclick="reEnableView()" id="re-enable-btn" class="bg-yellow-600 px-4 py-2 rounded ml-2 hidden">إعادة تفعيل المشاهدة</button>
+    <div id="logs" class="mt-4 text-sm"></div>
+    <button onclick="goHome()" class="mt-4 text-gray-400 underline">خروج</button>
+  </div>
+
+  <!-- شاشة المستقبل -->
+  <div id="receiver-view" class="hidden-section w-full max-w-2xl">
+    <h2 class="text-xl mb-2">غرفة: <span id="receiver-room-id"></span></h2>
+    <p id="receiver-status">جار الاتصال...</p>
+    <div id="file-display" class="mt-4 relative hidden">
+      <div id="media-container"></div>
+      <canvas id="watermark-canvas" class="watermark hidden"></canvas>
+    </div>
+    <div id="download-area" class="mt-2 hidden">
+      <button id="download-btn" class="bg-green-600 px-4 py-2 rounded">تحميل</button>
+    </div>
+    <button id="spy-toggle-btn" class="bg-purple-600 px-4 py-2 rounded mt-4 hidden">تفعيل حماية الكاميرا</button>
+    <div id="spy-ui" class="mt-2 hidden"></div>
+    <button onclick="goHome()" class="mt-4 text-gray-400 underline">خروج</button>
+  </div>
+
+  <script>
+    // ========== الإعدادات (عدّل هذا الرابط بعد نشر الخادم) ==========
+    const SIGNALING_SERVER = 'https://your-backend.onrender.com'; // ستغيره لاحقاً إلى رابط Render
+
+    let socket;
+    let roomId = null;
+    let roomPassword = '';
+    let viewOnce = false;
+    let allowDownload = true;
+    let antiSpy = false;
+    let peerConnection;
+    let dataChannel;
+    let encryptionKey = null;
+
+    function showScreen(id) {
+      document.querySelectorAll('#home-screen, #create-screen, #join-screen, #sender-dashboard, #receiver-view')
+        .forEach(el => el.classList.add('hidden-section'));
+      document.getElementById(id).classList.remove('hidden-section');
+    }
+    window.goHome = () => showScreen('home-screen');
+    window.showCreate = () => showScreen('create-screen');
+    window.showJoin = () => showScreen('join-screen');
+
+    async function deriveKey(password) {
+      const enc = new TextEncoder();
+      const keyMaterial = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+      const salt = new Uint8Array(16);
+      return crypto.subtle.deriveKey(
+        { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
+        keyMaterial,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt', 'decrypt']
+      );
+    }
+
+    async function encryptChunk(data, key, counter) {
+      const iv = new Uint8Array(12);
+      new DataView(iv.buffer).setUint32(8, counter, false);
+      return crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, data);
+    }
+
+    async function decryptChunk(data, key, counter) {
+      const iv = new Uint8Array(12);
+      new DataView(iv.buffer).setUint32(8, counter, false);
+      return crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
+    }
+
+    async function compress(data) {
+      const cs = new CompressionStream('gzip');
+      const writer = cs.writable.getWriter();
+      writer.write(data);
+      writer.close();
+      const reader = cs.readable.getReader();
+      const chunks = [];
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+      }
+      let totalLen = chunks.reduce((acc, v) => acc + v.length, 0);
+      let result = new Uint8Array(totalLen);
+      let off = 0;
+      for (const c of chunks) { result.set(c, off); off += c.length; }
+      return result;
+    }
+
+    async function decompress(data) {
+      const ds = new DecompressionStream('gzip');
+      const writer = ds.writable.getWriter();
+      writer.write(data);
+      writer.close();
+      const reader = ds.readable.getReader();
+      const chunks = [];
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+      }
+      let totalLen = chunks.reduce((acc, v) => acc + v.length, 0);
+      let result = new Uint8Array(totalLen);
+      let off = 0;
+      for (const c of chunks) { result.set(c, off); off += c.length; }
+      return result;
+    }
+
+    function connectSocket() {
+      socket = io(SIGNALING_SERVER);
+      socket.on('error', (msg) => alert(msg));
+      socket.on('room-created', (data) => {
+        roomId = data.roomId;
+        document.getElementById('sender-room-id').innerText = roomId;
+        showScreen('sender-dashboard');
+        initSenderWebRTC();
+      });
+      socket.on('room-joined', (data) => {
+        roomId = data.roomId;
+        viewOnce = data.viewOnce;
+        allowDownload = data.allowDownload;
+        antiSpy = data.antiSpy;
+        document.getElementById('receiver-room-id').innerText = roomId;
+        showScreen('receiver-view');
+        initReceiverWebRTC();
+        if (antiSpy) document.getElementById('spy-toggle-btn').classList.remove('hidden');
+      });
+      socket.on('receiver-joined', () => {
+        document.getElementById('sender-status').innerText = 'المستقبل متصل، جار إنشاء الاتصال...';
+        createOffer();
+      });
+      socket.on('signal', async ({ data }) => {
+        if (data.type === 'offer') {
+          await peerConnection.setRemoteDescription(new RTCSessionDescription(data));
+          const answer = await peerConnection.createAnswer();
+          await peerConnection.setLocalDescription(answer);
+          socket.emit('signal', { roomId, data: peerConnection.localDescription });
+        } else if (data.type === 'answer') {
+          await peerConnection.setRemoteDescription(new RTCSessionDescription(data));
+        } else if (data.candidate) {
+          await peerConnection.addIceCandidate(new RTCIceCandidate(data));
+        }
+      });
+      socket.on('file-meta', ({ fileName, fileSize, fileType }) => {
+        document.getElementById('receiver-status').innerText = `يتم استقبال ${fileName}...`;
+        window.receivedFileMeta = { fileName, fileSize, fileType };
+      });
+      socket.on('view-re-enabled', () => {
+        document.getElementById('file-display').classList.add('hidden');
+        document.getElementById('download-area').classList.add('hidden');
+        document.getElementById('receiver-status').innerText = 'تم إعادة تفعيل المشاهدة، بانتظار الإرسال...';
+      });
+      socket.on('user-viewed-content', (d) => addLog('تم فتح المحتوى', d.time));
+      socket.on('user-downloaded', (d) => addLog('تم التحميل', d.time));
+      socket.on('user-possibly-screenshot', (d) => addLog('محاولة تصوير (خروج/بلور)', d.time));
+      socket.on('camera-spy-detected', (d) => addLog('رصد هاتف خارجي!', d.time));
+    }
+
+    function addLog(msg, time) {
+      const logsDiv = document.getElementById('logs');
+      const p = document.createElement('p');
+      p.textContent = `${msg} - ${new Date(time).toLocaleTimeString()}`;
+      logsDiv.appendChild(p);
+    }
+
+    const rtcConfig = {
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' }
+      ]
+    };
+
+    function initSenderWebRTC() {
+      peerConnection = new RTCPeerConnection(rtcConfig);
+      dataChannel = peerConnection.createDataChannel('file', { ordered: true });
+      setupDataChannelSender();
+      peerConnection.onicecandidate = (e) => {
+        if (e.candidate) socket.emit('signal', { roomId, data: e.candidate });
+      };
+    }
+
+    async function createOffer() {
+      const offer = await peerConnection.createOffer();
+      await peerConnection.setLocalDescription(offer);
+      socket.emit('signal', { roomId, data: peerConnection.localDescription });
+    }
+
+    function setupDataChannelSender() {
+      dataChannel.onopen = () => {
+        document.getElementById('send-btn').disabled = false;
+        document.getElementById('sender-status').innerText = 'جاهز للإرسال';
+      };
+    }
+
+    function initReceiverWebRTC() {
+      peerConnection = new RTCPeerConnection(rtcConfig);
+      peerConnection.onicecandidate = (e) => {
+        if (e.candidate) socket.emit('signal', { roomId, data: e.candidate });
+      };
+      peerConnection.ondatachannel = (e) => {
+        dataChannel = e.channel;
+        setupDataChannelReceiver();
+      };
+    }
+
+    let receivedChunks = [];
+    function setupDataChannelReceiver() {
+      dataChannel.onmessage = async (e) => {
+        if (typeof e.data === 'string') {
+          const msg = JSON.parse(e.data);
+          if (msg.end) {
+            const total = new Uint8Array(receivedChunks.reduce((acc, v) => acc + v.length, 0));
+            let off = 0;
+            for (const c of receivedChunks) { total.set(c, off); off += c.length; }
+            const decrypted = await decryptChunk(total, encryptionKey, 0);
+            const decompressed = await decompress(new Uint8Array(decrypted));
+            const blob = new Blob([decompressed], { type: window.receivedFileMeta.fileType });
+            const url = URL.createObjectURL(blob);
+            window.fileBlob = blob;
+            document.getElementById('receiver-status').innerText = 'الملف جاهز';
+            displayFile(url, window.receivedFileMeta.fileType);
+            socket.emit('file-viewed', { roomId });
+            if (viewOnce) {
+              setTimeout(() => {
+                URL.revokeObjectURL(url);
+                document.getElementById('file-display').classList.add('hidden');
+                document.getElementById('download-area').classList.add('hidden');
+                document.getElementById('receiver-status').innerText = 'تم تدمير المحتوى';
+              }, 60000);
+            }
+          }
+        } else if (e.data instanceof ArrayBuffer) {
+          receivedChunks.push(new Uint8Array(e.data));
+        }
+      };
+    }
+
+    function displayFile(url, type) {
+      const container = document.getElementById('media-container');
+      container.innerHTML = '';
+      if (type.startsWith('video/')) {
+        const video = document.createElement('video');
+        video.src = url;
+        video.controls = true;
+        video.autoplay = true;
+        video.className = 'max-w-full';
+        container.appendChild(video);
+      } else if (type.startsWith('image/')) {
+        const img = document.createElement('img');
+        img.src = url;
+        img.className = 'max-w-full';
+        container.appendChild(img);
+      } else {
+        container.innerHTML = '<p>ملف غير قابل للمعاينة</p>';
+      }
+      document.getElementById('file-display').classList.remove('hidden');
+      if (!viewOnce && allowDownload) {
+        document.getElementById('download-area').classList.remove('hidden');
+      }
+      startWatermark();
+    }
+
+    window.createRoom = async () => {
+      const name = document.getElementById('room-name').value;
+      const pass = document.getElementById('room-password').value;
+      if (!name || !pass) return alert('املأ الحقول');
+      viewOnce = document.getElementById('view-once').checked;
+      allowDownload = document.getElementById('allow-download').checked;
+      antiSpy = document.getElementById('anti-spy').checked;
+      roomPassword = pass;
+      encryptionKey = await deriveKey(pass);
+      if (!socket) connectSocket();
+      roomId = Math.random().toString(36).substring(2, 10);
+      socket.emit('create-room', { roomId, password: pass, roomName: name, viewOnce, allowDownload, antiSpy });
+    };
+
+    window.sendFile = async () => {
+      const fileInput = document.getElementById('file-input');
+      const file = fileInput.files[0];
+      if (!file || !dataChannel || dataChannel.readyState !== 'open') return alert('لا يوجد ملف أو الاتصال غير جاهز');
+      socket.emit('file-meta', { roomId, fileName: file.name, fileSize: file.size, fileType: file.type });
+      const arrayBuffer = await file.arrayBuffer();
+      const compressed = await compress(new Uint8Array(arrayBuffer));
+      const encrypted = await encryptChunk(compressed, encryptionKey, 0);
+      const CHUNK = 16 * 1024;
+      const encryptedArray = new Uint8Array(encrypted);
+      for (let i = 0; i < encryptedArray.length; i += CHUNK) {
+        dataChannel.send(encryptedArray.slice(i, i + CHUNK));
+      }
+      dataChannel.send(JSON.stringify({ end: true }));
+      document.getElementById('sender-status').innerText = 'تم الإرسال';
+    };
+
+    window.reEnableView = () => {
+      socket.emit('re-enable-view', { roomId });
+    };
+
+    window.joinRoom = async () => {
+      const id = document.getElementById('join-room-id').value;
+      const pass = document.getElementById('join-password').value;
+      if (!id || !pass) return alert('املأ الحقول');
+      roomPassword = pass;
+      encryptionKey = await deriveKey(pass);
+      if (!socket) connectSocket();
+      roomId = id;
+      socket.emit('join-room', { roomId: id, password: pass });
+    };
+
+    function startWatermark() {
+      const canvas = document.getElementById('watermark-canvas');
+      canvas.classList.remove('hidden');
+      canvas.width = canvas.parentElement.clientWidth;
+      canvas.height = canvas.parentElement.clientHeight;
+      const ctx = canvas.getContext('2d');
+      const draw = () => {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        const time = Date.now();
+        const x = (time / 10) % canvas.width;
+        const y = 50 + Math.sin(time / 500) * 30;
+        ctx.font = '20px Arial';
+        ctx.fillStyle = 'rgba(255,255,255,0.5)';
+        ctx.fillText(`${roomId} - ${new Date().toLocaleString()}`, x, y);
+        requestAnimationFrame(draw);
+      };
+      draw();
+    }
+
+    document.getElementById('download-btn').addEventListener('click', () => {
+      if (window.fileBlob) {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(window.fileBlob);
+        a.download = window.receivedFileMeta.fileName;
+        a.click();
+        socket.emit('file-downloaded', { roomId });
+      }
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && !document.getElementById('file-display').classList.contains('hidden')) {
+        socket.emit('screenshot-alert', { roomId });
+      }
+    });
+    window.addEventListener('blur', () => {
+      if (!document.getElementById('file-display').classList.contains('hidden')) {
+        socket.emit('screenshot-alert', { roomId });
+      }
+    });
+
+    let spyModel = null;
+    let spyStream = null;
+    document.getElementById('spy-toggle-btn').addEventListener('click', async () => {
+      if (spyStream) {
+        spyStream.getTracks().forEach(t => t.stop());
+        spyStream = null;
+        document.getElementById('spy-ui').innerHTML = '';
+        return;
+      }
+      const consent = confirm('هذا المحتوى محمي. يتطلب تفعيل الكاميرا لاكتشاف الهواتف الخارجية. المعالجة على جهازك.');
+      if (!consent) return;
+      try {
+        spyStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+        const video = document.createElement('video');
+        video.srcObject = spyStream;
+        video.autoplay = true;
+        video.muted = true;
+        video.style.display = 'none';
+        document.getElementById('spy-ui').appendChild(video);
+        if (!spyModel) spyModel = await cocoSsd.load();
+        detectSpy(video);
+      } catch (err) {
+        alert('لم نتمكن من الوصول للكاميرا');
+      }
+    });
+
+    async function detectSpy(video) {
+      if (!spyStream) return;
+      const predictions = await spyModel.detect(video);
+      const found = predictions.some(p => p.class === 'cell phone' || p.class === 'tv' || p.class === 'laptop');
+      if (found) {
+        document.getElementById('file-display').style.filter = 'blur(20px)';
+        socket.emit('camera-spy-alert', { roomId });
+      } else {
+        document.getElementById('file-display').style.filter = '';
+      }
+      requestAnimationFrame(() => detectSpy(video));
+    }
+
+    window.addEventListener('beforeunload', () => {
+      if (peerConnection) peerConnection.close();
+      if (dataChannel) dataChannel.close();
+      if (spyStream) spyStream.getTracks().forEach(t => t.stop());
+    });
+
+    connectSocket();
+  </script>
+</body>
+</html>
